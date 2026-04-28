@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scraper-config
+  namespace: product-intel
+  labels:
+    app.kubernetes.io/name: scraper
+    app.kubernetes.io/part-of: product-intel
+data:
+  SCRAPE_TOP_N: "20"
+  REQUEST_DELAY_MIN: "1.5"
+  REQUEST_DELAY_MAX: "3.5"
+  MAX_RETRIES: "3"
+  DB_HOST: "postgres-svc.product-intel.svc.cluster.local"
+  DB_PORT: "5432"
+  DB_NAME: "product_intel"

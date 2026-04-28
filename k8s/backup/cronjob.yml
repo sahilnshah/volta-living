@@ -1,0 +1,148 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: product-intel
+  labels:
+    app.kubernetes.io/name: backup
+    app.kubernetes.io/part-of: product-intel
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 600
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: backup
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: pg-backup
+              image: postgres:16-alpine
+              env:
+                - name: PGHOST
+                  value: "postgres-svc.product-intel.svc.cluster.local"
+                - name: PGPORT
+                  value: "5432"
+                - name: PGDATABASE
+                  valueFrom:
+                    secretKeyRef:
+                      name: product-intel-secrets
+                      key: DB_NAME
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: product-intel-secrets
+                      key: DB_USER
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: product-intel-secrets
+                      key: DB_PASSWORD
+                - name: B2_APPLICATION_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: product-intel-secrets
+                      key: B2_APPLICATION_KEY_ID
+                      optional: true
+                - name: B2_APPLICATION_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: product-intel-secrets
+                      key: B2_APPLICATION_KEY
+                      optional: true
+                - name: B2_BUCKET_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: product-intel-secrets
+                      key: B2_BUCKET_NAME
+                      optional: true
+                - name: TELEGRAM_BOT_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: product-intel-secrets
+                      key: TELEGRAM_BOT_TOKEN
+                      optional: true
+                - name: TELEGRAM_CHAT_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: product-intel-secrets
+                      key: TELEGRAM_CHAT_ID
+                      optional: true
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+
+                  TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+                  DUMP_FILE="/tmp/product_intel_${TIMESTAMP}.sql"
+                  GZ_FILE="${DUMP_FILE}.gz"
+
+                  send_telegram() {
+                    local message="$1"
+                    if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
+                      wget -q -O /dev/null \
+                        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                        --post-data="chat_id=${TELEGRAM_CHAT_ID}&text=${message}&parse_mode=Markdown" \
+                        2>/dev/null || true
+                    fi
+                  }
+
+                  echo "[backup] Starting pg_dump at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  if pg_dump --format=plain --no-owner --no-acl > "${DUMP_FILE}"; then
+                    gzip "${DUMP_FILE}"
+                    SIZE="$(du -h "${GZ_FILE}" | cut -f1)"
+                    echo "[backup] Dump created: ${GZ_FILE} (${SIZE})"
+                  else
+                    send_telegram "Product Intel Backup FAILED at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                    echo "[backup] pg_dump failed" >&2
+                    exit 1
+                  fi
+
+                  if [ -n "${B2_BUCKET_NAME:-}" ] && [ -n "${B2_APPLICATION_KEY_ID:-}" ]; then
+                    echo "[backup] Installing b2 CLI..."
+                    apk add --no-cache python3 py3-pip > /dev/null 2>&1
+                    pip3 install --quiet --break-system-packages b2sdk b2 2>/dev/null
+
+                    echo "[backup] Authorizing B2..."
+                    b2 authorize-account "${B2_APPLICATION_KEY_ID}" "${B2_APPLICATION_KEY}"
+
+                    echo "[backup] Uploading to B2..."
+                    b2 upload-file "${B2_BUCKET_NAME}" "${GZ_FILE}" "backups/product_intel_${TIMESTAMP}.sql.gz"
+
+                    echo "[backup] Cleaning up old B2 backups (>7 days)..."
+                    CUTOFF="$(date -u -d '7 days ago' +%s 2>/dev/null || date -u -v-7d +%s 2>/dev/null || echo 0)"
+                    if [ "${CUTOFF}" -gt 0 ]; then
+                      b2 ls --long "${B2_BUCKET_NAME}" backups/ 2>/dev/null | while read -r line; do
+                        FILE_DATE="$(echo "${line}" | awk '{print $4}')"
+                        FILE_EPOCH="$(date -u -d "${FILE_DATE}" +%s 2>/dev/null || echo 999999999999)"
+                        FILE_ID="$(echo "${line}" | awk '{print $1}')"
+                        FILE_NAME="$(echo "${line}" | awk '{print $6}')"
+                        if [ "${FILE_EPOCH}" -lt "${CUTOFF}" ]; then
+                          echo "[backup] Deleting old backup: ${FILE_NAME}"
+                          b2 delete-file-version "${FILE_NAME}" "${FILE_ID}" || true
+                        fi
+                      done
+                    fi
+
+                    send_telegram "Product Intel Backup OK: ${SIZE} uploaded to B2 at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  else
+                    echo "[backup] B2 not configured, dump stays at ${GZ_FILE}"
+                    send_telegram "Product Intel Backup OK (local only): ${SIZE} at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  fi
+
+                  rm -f "${GZ_FILE}"
+                  echo "[backup] Done at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              resources:
+                requests:
+                  memory: "64Mi"
+                  cpu: "50m"
+                limits:
+                  memory: "128Mi"
+                  cpu: "100m"

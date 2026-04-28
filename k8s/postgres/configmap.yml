@@ -1,0 +1,136 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-initdb
+  namespace: product-intel
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: product-intel
+data:
+  init.sql: |
+    -- Product Intelligence - Database Initialization
+    -- This script runs once when the postgres data directory is empty.
+
+    CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+    -- -------------------------------------------------------------------
+    -- Products table
+    -- -------------------------------------------------------------------
+    CREATE TABLE IF NOT EXISTS products (
+        id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        external_id     TEXT UNIQUE NOT NULL,
+        name            TEXT NOT NULL,
+        brand           TEXT,
+        category        TEXT,
+        subcategory     TEXT,
+        url             TEXT,
+        image_url       TEXT,
+        current_price   NUMERIC(10, 2),
+        original_price  NUMERIC(10, 2),
+        currency        TEXT DEFAULT 'USD',
+        in_stock        BOOLEAN DEFAULT TRUE,
+        rating          NUMERIC(3, 2),
+        review_count    INTEGER DEFAULT 0,
+        description     TEXT,
+        style_tags      TEXT[],
+        metadata        JSONB DEFAULT '{}',
+        first_seen_at   TIMESTAMPTZ DEFAULT NOW(),
+        last_scraped_at TIMESTAMPTZ DEFAULT NOW(),
+        created_at      TIMESTAMPTZ DEFAULT NOW(),
+        updated_at      TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    -- -------------------------------------------------------------------
+    -- Price history
+    -- -------------------------------------------------------------------
+    CREATE TABLE IF NOT EXISTS price_history (
+        id          UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        product_id  UUID NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        price       NUMERIC(10, 2) NOT NULL,
+        currency    TEXT DEFAULT 'USD',
+        in_stock    BOOLEAN DEFAULT TRUE,
+        recorded_at TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    -- -------------------------------------------------------------------
+    -- Stock / OOS events
+    -- -------------------------------------------------------------------
+    CREATE TABLE IF NOT EXISTS stock_events (
+        id          UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        product_id  UUID NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        event_type  TEXT NOT NULL CHECK (event_type IN ('out_of_stock', 'back_in_stock')),
+        detected_at TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    -- -------------------------------------------------------------------
+    -- Scrape runs (audit log)
+    -- -------------------------------------------------------------------
+    CREATE TABLE IF NOT EXISTS scrape_runs (
+        id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        started_at      TIMESTAMPTZ DEFAULT NOW(),
+        finished_at     TIMESTAMPTZ,
+        status          TEXT DEFAULT 'running' CHECK (status IN ('running', 'completed', 'failed')),
+        products_found  INTEGER DEFAULT 0,
+        products_new    INTEGER DEFAULT 0,
+        products_updated INTEGER DEFAULT 0,
+        errors          INTEGER DEFAULT 0,
+        error_details   JSONB DEFAULT '[]',
+        metadata        JSONB DEFAULT '{}'
+    );
+
+    -- -------------------------------------------------------------------
+    -- Notifications log
+    -- -------------------------------------------------------------------
+    CREATE TABLE IF NOT EXISTS notifications (
+        id          UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        channel     TEXT NOT NULL CHECK (channel IN ('email', 'telegram', 'sheets')),
+        event_type  TEXT NOT NULL,
+        payload     JSONB DEFAULT '{}',
+        status      TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed')),
+        error       TEXT,
+        sent_at     TIMESTAMPTZ,
+        created_at  TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    -- -------------------------------------------------------------------
+    -- Indexes
+    -- -------------------------------------------------------------------
+    CREATE INDEX IF NOT EXISTS idx_products_brand ON products(brand);
+    CREATE INDEX IF NOT EXISTS idx_products_category ON products(category);
+    CREATE INDEX IF NOT EXISTS idx_products_in_stock ON products(in_stock);
+    CREATE INDEX IF NOT EXISTS idx_products_last_scraped ON products(last_scraped_at);
+    CREATE INDEX IF NOT EXISTS idx_price_history_product ON price_history(product_id);
+    CREATE INDEX IF NOT EXISTS idx_price_history_recorded ON price_history(recorded_at);
+    CREATE INDEX IF NOT EXISTS idx_stock_events_product ON stock_events(product_id);
+    CREATE INDEX IF NOT EXISTS idx_stock_events_detected ON stock_events(detected_at);
+    CREATE INDEX IF NOT EXISTS idx_scrape_runs_started ON scrape_runs(started_at);
+    CREATE INDEX IF NOT EXISTS idx_notifications_channel ON notifications(channel);
+
+    -- -------------------------------------------------------------------
+    -- Materialized view: product summary (for dashboard)
+    -- -------------------------------------------------------------------
+    CREATE MATERIALIZED VIEW IF NOT EXISTS mv_product_summary AS
+    SELECT
+        p.id,
+        p.name,
+        p.brand,
+        p.category,
+        p.current_price,
+        p.original_price,
+        p.in_stock,
+        p.rating,
+        p.review_count,
+        p.image_url,
+        p.url,
+        p.last_scraped_at,
+        COALESCE(
+            (SELECT price FROM price_history
+             WHERE product_id = p.id
+             ORDER BY recorded_at DESC OFFSET 1 LIMIT 1),
+            p.current_price
+        ) AS previous_price,
+        (SELECT COUNT(*) FROM price_history WHERE product_id = p.id) AS price_change_count,
+        (SELECT COUNT(*) FROM stock_events WHERE product_id = p.id AND event_type = 'out_of_stock') AS oos_count
+    FROM products p;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mv_product_summary_id ON mv_product_summary(id);
