@@ -319,6 +319,36 @@ for cat_name, collection in FABLEROOM_COLLECTIONS.items():
 cur.execute("UPDATE scrape_runs SET status='success', products_found=%s, categories_scraped=%s, completed_at=NOW() WHERE id=%s", (fb_total, len(FABLEROOM_COLLECTIONS), fb_run))
 print(f"  Total: {fb_total}")
 
+# Classify styles for products missing style_tag
+print("\nClassifying product styles...")
+style_rules = [
+    ("Mid-Century Modern", r"mid.century|tapered|walnut|teak|retro"),
+    ("Scandi/Minimalist", r"scandi|nordic|minimalist|birch|pine|simple"),
+    ("Industrial", r"industrial|iron|pipe|raw|steel|reclaimed|loft"),
+    ("Farmhouse/Rustic", r"farmhouse|rustic|distressed|barn|country|cottage"),
+    ("Coastal/Hamptons", r"coastal|hamptons|nautical|beach|rattan|wicker"),
+    ("Bohemian", r"bohemian|boho|macrame|ethnic|tribal|moroccan|kilim"),
+    ("Traditional/Classic", r"traditional|classic|ornate|antique|victorian|carved|mahogany"),
+    ("Transitional", r"wood|oak|solid|natural|bamboo|mango"),
+    ("Contemporary", r"glass|chrome|metal|gloss|led|modern|sleek|geometric|velvet|fabric|upholster"),
+]
+
+cur.execute("SELECT DISTINCT ps.product_id_fk, p.name FROM product_snapshots ps JOIN products p ON ps.product_id_fk = p.id WHERE ps.style_tag IS NULL")
+unclassified = cur.fetchall()
+classified = 0
+for pid, name in unclassified:
+    name_lower = name.lower()
+    matched = None
+    for style, pattern in style_rules:
+        if re.search(pattern, name_lower):
+            matched = style
+            break
+    if not matched:
+        matched = "Contemporary"
+    cur.execute("UPDATE product_snapshots SET style_tag = %s, style_confidence = 0.65 WHERE product_id_fk = %s AND style_tag IS NULL", (matched, pid))
+    classified += 1
+print(f"  Classified {classified} products")
+
 # Refresh views
 print("\nRefreshing views...")
 for v in ["mv_rank_delta", "mv_review_velocity", "mv_rank_30d_avg", "mv_white_space"]:
