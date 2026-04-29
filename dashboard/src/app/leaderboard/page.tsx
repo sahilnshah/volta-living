@@ -28,7 +28,7 @@ function LeaderboardContent() {
   const pathname = usePathname();
 
   const limit = parseInt(searchParams.get('limit') || '20', 10);
-  const sort = (searchParams.get('sort') as SortField) || 'rank_velocity';
+  const sort = (searchParams.get('sort') as SortField) || 'rank';
 
   const apiUrl = `/api/leaderboard?${searchParams.toString()}`;
   const { data, error, isLoading, mutate } = useSWR<LeaderboardResponse>(
