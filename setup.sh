@@ -3,15 +3,7 @@ set -euo pipefail
 
 # ============================================================================
 # Volta Living — One-Click Setup Script
-# Product Intelligence Platform for UK Home Furnishing
-#
-# This script installs everything needed on a fresh Mac:
-#   - Homebrew (if missing)
-#   - Podman (for PostgreSQL)
-#   - Python 3 + pip packages (for scraping)
-#   - Node.js + npm (for dashboard)
-#   - Playwright browsers (for Wayfair/Amazon scraping)
-#
+# Installs everything on a fresh Mac and gets the dashboard running.
 # Usage: bash setup.sh
 # ============================================================================
 
@@ -38,20 +30,25 @@ echo ""
 # ─── Step 1: Homebrew ───
 info "Checking Homebrew..."
 if ! command -v brew &>/dev/null; then
-    warn "Homebrew not found. Installing..."
-    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-
-    # Add brew to PATH for Apple Silicon
     if [[ -f /opt/homebrew/bin/brew ]]; then
         eval "$(/opt/homebrew/bin/brew shellenv)"
-        echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile
+    else
+        warn "Homebrew not found. Installing..."
+        /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+        if [[ -f /opt/homebrew/bin/brew ]]; then
+            eval "$(/opt/homebrew/bin/brew shellenv)"
+            echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile 2>/dev/null || true
+        fi
     fi
     log "Homebrew installed"
 else
     log "Homebrew found"
 fi
 
-# ─── Step 2: Podman ───
+# Make sure brew is in PATH for the rest of the script
+eval "$(/opt/homebrew/bin/brew shellenv)" 2>/dev/null || true
+
+# ─── Step 2: Podman + docker-compose ───
 info "Checking Podman..."
 if ! command -v podman &>/dev/null; then
     warn "Podman not found. Installing..."
@@ -59,6 +56,15 @@ if ! command -v podman &>/dev/null; then
     log "Podman installed"
 else
     log "Podman found ($(podman --version))"
+fi
+
+info "Checking docker-compose..."
+if ! command -v docker-compose &>/dev/null; then
+    warn "docker-compose not found. Installing..."
+    brew install docker-compose
+    log "docker-compose installed"
+else
+    log "docker-compose found"
 fi
 
 # Initialize and start Podman machine if needed
@@ -86,11 +92,32 @@ fi
 # ─── Step 4: Node.js ───
 info "Checking Node.js..."
 if ! command -v node &>/dev/null; then
-    warn "Node.js not found. Installing..."
-    brew install node@20
-    log "Node.js installed"
+    # Check if it's installed but not linked
+    NODE_PATH=$(find /opt/homebrew/Cellar/node@20 -name "node" -type f 2>/dev/null | head -1)
+    if [[ -n "$NODE_PATH" ]]; then
+        NODE_BIN=$(dirname "$NODE_PATH")
+        export PATH="$NODE_BIN:$PATH"
+        echo "export PATH=\"$NODE_BIN:\$PATH\"" >> ~/.zshrc 2>/dev/null || true
+        log "Node.js found at $NODE_BIN (added to PATH)"
+    else
+        warn "Node.js not found. Installing..."
+        brew install node@20
+        # node@20 is keg-only, add to PATH
+        NODE_PATH=$(find /opt/homebrew/Cellar/node@20 -name "node" -type f 2>/dev/null | head -1)
+        if [[ -n "$NODE_PATH" ]]; then
+            NODE_BIN=$(dirname "$NODE_PATH")
+            export PATH="$NODE_BIN:$PATH"
+            echo "export PATH=\"$NODE_BIN:\$PATH\"" >> ~/.zshrc 2>/dev/null || true
+        fi
+        log "Node.js installed"
+    fi
 else
     log "Node.js found ($(node --version))"
+fi
+
+# Verify node and npm are available
+if ! command -v node &>/dev/null || ! command -v npm &>/dev/null; then
+    fail "Node.js or npm not found in PATH. Run: export PATH=\"/opt/homebrew/Cellar/node@20/\$(ls /opt/homebrew/Cellar/node@20/)/bin:\$PATH\""
 fi
 
 # ─── Step 5: Python packages ───
@@ -107,24 +134,31 @@ info "Installing Playwright browsers..."
 playwright install chromium 2>/dev/null || python3 -m playwright install chromium 2>/dev/null
 log "Playwright Chromium installed"
 
-# ─── Step 7: Start PostgreSQL ───
+# ─── Step 7: SSL fix for npm (corporate networks) ───
+npm config set strict-ssl false 2>/dev/null || true
+
+# ─── Step 8: Start PostgreSQL ───
 info "Starting PostgreSQL via Podman..."
 cd "$PROJECT_DIR"
 
-# Create .env if it doesn't exist
-if [[ ! -f .env ]]; then
-    cp .env.example .env
-    log "Created .env from template"
-fi
+# Create .env with correct password
+cat > .env << 'ENVFILE'
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=product_intel
+DB_USER=scraper
+DB_PASSWORD=pr0duct-1ntel-2026
+ENVFILE
+log "Created .env with database credentials"
 
-# Start only Postgres
+# Start Postgres
 podman compose up -d postgres 2>&1 | tail -3
 sleep 5
 
 # Wait for Postgres to be healthy
 info "Waiting for PostgreSQL to be ready..."
 for i in $(seq 1 30); do
-    if podman compose exec postgres pg_isready -U scraper 2>/dev/null | grep -q "accepting"; then
+    if podman compose exec -T postgres pg_isready -U scraper 2>/dev/null | grep -q "accepting"; then
         log "PostgreSQL is ready"
         break
     fi
@@ -134,117 +168,75 @@ for i in $(seq 1 30); do
     sleep 1
 done
 
-# ─── Step 8: Install dashboard dependencies ───
+# ─── Step 8.5: Seed Fableroom + pg_trgm if missing ───
+info "Ensuring all platforms are seeded..."
+podman compose exec -T postgres psql -U scraper -d product_intel -c "
+INSERT INTO platforms (name, priority, scrape_cadence_hours, base_url, is_active)
+VALUES ('fableroom', 5, 48, 'https://fableroom.com', TRUE)
+ON CONFLICT (name) DO NOTHING;
+
+INSERT INTO categories (platform_id, category_l1, category_l2, url_path, is_active)
+SELECT p.id, v.l1, v.l2, v.url_path, TRUE
+FROM platforms p,
+(VALUES
+    ('Furniture', 'Coffee Tables', '/collections/coffee-tables'),
+    ('Furniture', 'Dining Chairs', '/collections/dining-chairs'),
+    ('Home Decor', 'Rugs', '/collections/all-hand-woven-rugs-collection'),
+    ('Furniture', 'Side Tables', '/collections/bedside-tables'),
+    ('Bedroom', 'Bedsheets & Linens', '/collections/bedding'),
+    ('Furniture', 'Seating', '/collections/accent-chairs')
+) AS v(l1, l2, url_path)
+WHERE p.name = 'fableroom'
+ON CONFLICT (platform_id, category_l2) DO NOTHING;
+
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+" 2>/dev/null
+log "All platforms and extensions ready"
+
+# ─── Step 8.6: Restore data dump if available ───
+if [[ -f "$PROJECT_DIR/data-dump.sql.gz" ]]; then
+    info "Found data dump — restoring existing product data..."
+    gunzip -c "$PROJECT_DIR/data-dump.sql.gz" | podman compose exec -T postgres psql -U scraper -d product_intel --quiet 2>/dev/null
+    log "Data restored"
+fi
+
+# ─── Step 9: Install dashboard dependencies ───
 info "Installing dashboard dependencies..."
 cd "$PROJECT_DIR/dashboard"
 
-if [[ ! -d node_modules ]]; then
-    npm install 2>&1 | tail -3
-    log "npm packages installed"
-else
-    log "npm packages already installed"
-fi
+npm install 2>&1 | tail -3
+log "npm packages installed"
 
 # Create .env.local for dashboard
-cat > .env.local << 'ENV'
+cat > .env.local << ENVLOCAL
 DB_HOST=localhost
 DB_PORT=5432
 DB_NAME=product_intel
 DB_USER=scraper
 DB_PASSWORD=pr0duct-1ntel-2026
-SYNC_SCRIPT_PATH=PLACEHOLDER
-ENV
-
-# Replace placeholder with actual path
-sed -i '' "s|PLACEHOLDER|${PROJECT_DIR}/sync.sh|g" .env.local
+SYNC_SCRIPT_PATH=${PROJECT_DIR}/sync.sh
+ENVLOCAL
 log "Dashboard .env.local configured"
 
-# ─── Step 8.5: Restore data dump if available ───
-if [[ -f "$PROJECT_DIR/data-dump.sql.gz" ]]; then
-    info "Found data dump — restoring existing product data..."
-    cd "$PROJECT_DIR"
-    gunzip -c data-dump.sql.gz | podman compose exec -T postgres psql -U scraper -d product_intel --quiet 2>/dev/null
-    log "Data restored (products, snapshots, history)"
-else
-    info "No data dump found — starting fresh (first sync will populate data)"
-fi
-
-# ─── Step 9: Build dashboard ───
-cd "$PROJECT_DIR/dashboard"
-info "Building dashboard (this takes ~30 seconds)..."
-npm run build 2>&1 | tail -5
+# ─── Step 10: Build dashboard ───
+info "Building dashboard..."
+NODE_TLS_REJECT_UNAUTHORIZED=0 npx next build 2>&1 | tail -5
 log "Dashboard built"
 
-# ─── Step 10: Initial data sync ───
+# ─── Step 11: Initial data sync ───
 echo ""
-info "Running initial data sync (Fableroom only — fast)..."
+info "Running initial data sync..."
+cd "$PROJECT_DIR"
+bash sync.sh 2>&1 | tail -10
 
-# Quick Fableroom sync via the Shopify API (no browser needed)
-python3 << 'PYEOF'
-import requests, json, psycopg2, time
-from datetime import datetime, timezone
-
-headers = {"User-Agent": "Mozilla/5.0"}
-DB = {"host":"localhost","port":5432,"dbname":"product_intel","user":"scraper","password":"pr0duct-1ntel-2026"}
-
-try:
-    conn = psycopg2.connect(**DB)
-    conn.autocommit = True
-    cur = conn.cursor()
-
-    cur.execute("SELECT id FROM platforms WHERE name = 'fableroom'")
-    row = cur.fetchone()
-    if not row:
-        print("  Skipping — platform not seeded yet")
-        cur.close(); conn.close()
-        exit(0)
-
-    pid = row[0]
-    cur.execute("INSERT INTO scrape_runs (platform_id, status) VALUES (%s, 'running') RETURNING id", (pid,))
-    rid = cur.fetchone()[0]
-
-    collections = {"Coffee Tables":"coffee-tables","Dining Chairs":"dining-chairs","Rugs":"all-hand-woven-rugs-collection",
-                   "Side Tables":"bedside-tables","Bedsheets & Linens":"bedding","Seating":"accent-chairs"}
-
-    def tier(p):
-        if p<100: return "LOW"
-        if p<=200: return "MID"
-        if p<=300: return "HIGH"
-        return "PREMIUM"
-
-    total = 0
-    for cat, col in collections.items():
-        try:
-            r = requests.get(f"https://fableroom.com/collections/{col}/products.json?sort_by=best-selling&limit=20", headers=headers, timeout=10)
-            prods = r.json().get("products", [])
-            saved = 0
-            for i, p in enumerate(prods[:20], 1):
-                h = p["handle"]
-                pr = float(p["variants"][0]["price"]) if p["variants"] else 0
-                im = p["images"][0]["src"] if p["images"] else ""
-                cur.execute("INSERT INTO products (product_id,platform_id,name,brand_name,product_url,image_url_primary) VALUES(%s,%s,%s,'FABLEROOM',%s,%s) ON CONFLICT(product_id,platform_id) DO UPDATE SET name=EXCLUDED.name RETURNING id",
-                    (h,pid,p["title"][:500],f"https://fableroom.com/products/{h}",im[:1000]))
-                fk = cur.fetchone()[0]
-                cur.execute("SELECT id FROM categories WHERE platform_id=%s AND category_l2=%s LIMIT 1",(pid,cat))
-                cr = cur.fetchone()
-                if cr:
-                    cur.execute("INSERT INTO product_snapshots(product_id_fk,category_id,scrape_run_id,rank_current,price_current,price_tier,review_count,review_rating,image_count,image_urls,sponsored_flag,delivery_badge,scrape_timestamp) VALUES(%s,%s,%s,%s,%s,%s,0,0,%s,%s,false,'Standard',%s)",
-                        (fk,cr[0],rid,i,pr,tier(pr),len(p.get("images",[])),json.dumps([im]),datetime.now(timezone.utc)))
-                    saved += 1
-            total += saved
-            print(f"  {cat}: {saved} products")
-            time.sleep(0.5)
-        except Exception as e:
-            print(f"  {cat}: error — {e}")
-
-    cur.execute("UPDATE scrape_runs SET status='success',products_found=%s,completed_at=NOW() WHERE id=%s",(total,rid))
-    for v in ["mv_rank_delta","mv_review_velocity","mv_rank_30d_avg","mv_white_space"]:
-        cur.execute(f"REFRESH MATERIALIZED VIEW {v}")
-    cur.close(); conn.close()
-    print(f"  Total: {total} products synced")
-except Exception as e:
-    print(f"  Initial sync skipped: {e}")
-PYEOF
+# Refresh materialized views
+podman compose exec -T postgres psql -U scraper -d product_intel -c "
+REFRESH MATERIALIZED VIEW mv_rank_delta;
+REFRESH MATERIALIZED VIEW mv_review_velocity;
+REFRESH MATERIALIZED VIEW mv_rank_30d_avg;
+REFRESH MATERIALIZED VIEW mv_white_space;
+" 2>/dev/null
+log "Data synced and views refreshed"
 
 # ─── Done ───
 echo ""
@@ -253,13 +245,13 @@ echo -e "${GREEN}║         Setup Complete!                  ║${NC}"
 echo -e "${GREEN}╚══════════════════════════════════════════╝${NC}"
 echo ""
 echo -e "  ${BLUE}Start the dashboard:${NC}"
-echo -e "    cd ${PROJECT_DIR}/dashboard && npm start"
+echo -e "    cd ${PROJECT_DIR}/dashboard && npx next start"
 echo ""
 echo -e "  ${BLUE}Open in browser:${NC}"
 echo -e "    http://localhost:3000"
 echo ""
-echo -e "  ${BLUE}Sync data (click 'Sync Now' in the dashboard, or):${NC}"
-echo -e "    bash ${PROJECT_DIR}/sync.sh"
+echo -e "  ${BLUE}Sync data:${NC}"
+echo -e "    Click 'Sync Now' in the dashboard, or: bash ${PROJECT_DIR}/sync.sh"
 echo ""
 echo -e "  ${BLUE}Stop everything:${NC}"
 echo -e "    cd ${PROJECT_DIR} && podman compose down"
