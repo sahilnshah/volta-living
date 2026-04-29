@@ -213,7 +213,7 @@ FROM platforms p,
     ('Home Decor',   'Rugs',                '/keyword.php?keyword=rugs&sortby=bestselling'),
     ('Office',       'Home Office',         '/keyword.php?keyword=home+office+desk&sortby=bestselling'),
     ('Living Room',  'Side Tables',         '/keyword.php?keyword=side+tables&sortby=bestselling'),
-    ('Bedroom',      'Bedsheets & Linens',  '/keyword.php?keyword=bedsheets+linens&sortby=bestselling')
+    ('Bedroom',      'Bedsheets & Linens',  '/keyword.php?keyword=bed+sheets+linen&sortby=bestselling')
 ) AS v(l1, l2, url_path)
 WHERE p.name = 'wayfair_uk'
 ON CONFLICT (platform_id, category_l2) DO NOTHING;
@@ -262,3 +262,26 @@ FROM platforms p,
 ) AS v(l1, l2, url_path)
 WHERE p.name = 'argos'
 ON CONFLICT (platform_id, category_l2) DO NOTHING;
+
+-- Seed fableroom platform
+INSERT INTO platforms (name, priority, scrape_cadence_hours, base_url, is_active)
+VALUES ('fableroom', 5, 48, 'https://fableroom.com', TRUE)
+ON CONFLICT (name) DO NOTHING;
+
+-- Seed categories for fableroom
+INSERT INTO categories (platform_id, category_l1, category_l2, url_path, is_active)
+SELECT p.id, v.l1, v.l2, v.url_path, TRUE
+FROM platforms p,
+(VALUES
+    ('Furniture',  'Coffee Tables',       '/collections/coffee-tables'),
+    ('Furniture',  'Dining Chairs',       '/collections/dining-chairs'),
+    ('Home Decor', 'Rugs',                '/collections/all-hand-woven-rugs-collection'),
+    ('Furniture',  'Side Tables',         '/collections/bedside-tables'),
+    ('Bedroom',    'Bedsheets & Linens',  '/collections/bedding'),
+    ('Furniture',  'Seating',             '/collections/accent-chairs')
+) AS v(l1, l2, url_path)
+WHERE p.name = 'fableroom'
+ON CONFLICT (platform_id, category_l2) DO NOTHING;
+
+-- Enable pg_trgm for fuzzy product matching
+CREATE EXTENSION IF NOT EXISTS pg_trgm;

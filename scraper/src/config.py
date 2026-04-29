@@ -29,7 +29,7 @@ WAYFAIR_CATEGORY_URLS: dict[str, str] = {
     "Rugs": "/keyword.php?keyword=rugs&sortby=bestselling",
     "Home Office": "/keyword.php?keyword=home+office+desk&sortby=bestselling",
     "Side Tables": "/keyword.php?keyword=side+tables&sortby=bestselling",
-    "Bedsheets & Linens": "/keyword.php?keyword=bedsheets+linens&sortby=bestselling",
+    "Bedsheets & Linens": "/keyword.php?keyword=bed+sheets+linen&sortby=bestselling",
 }
 
 AMAZON_CATEGORY_URLS: dict[str, str] = {

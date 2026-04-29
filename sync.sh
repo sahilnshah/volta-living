@@ -64,7 +64,7 @@ WAYFAIR_CATEGORIES = {
     "Rugs": "/keyword.php?keyword=rugs&sortby=bestselling",
     "Home Office": "/keyword.php?keyword=home+office+desk&sortby=bestselling",
     "Side Tables": "/keyword.php?keyword=side+tables&sortby=bestselling",
-    "Bedsheets & Linens": "/keyword.php?keyword=bedsheets+linens&sortby=bestselling",
+    "Bedsheets & Linens": "/keyword.php?keyword=bed+sheets+linen&sortby=bestselling",
 }
 
 AMAZON_CATEGORIES = {
@@ -253,6 +253,7 @@ headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 for cat_name, collection in FABLEROOM_COLLECTIONS.items():
     print(f"  [{cat_name}]")
     try:
+        # Get products from Shopify API
         all_prods = []
         pg = 1
         while len(all_prods) < 20:
@@ -262,12 +263,38 @@ for cat_name, collection in FABLEROOM_COLLECTIONS.items():
             all_prods.extend(prods)
             pg += 1
             time.sleep(0.5)
+
+        # Scrape delivery badges from HTML
+        delivery_map = {}
+        try:
+            html_r = requests.get(f"https://fableroom.com/collections/{collection}?sort_by=best-selling", headers=headers, timeout=10)
+            soup = BeautifulSoup(html_r.text, "lxml")
+            cards = soup.select(".card--product")
+            for card in cards:
+                link = card.select_one("a[href*='/products/']")
+                badge_el = card.select_one(".metafield_location_availablity")
+                if link and badge_el:
+                    href = link.get("href", "")
+                    handle = href.split("/products/")[-1].split("?")[0] if "/products/" in href else ""
+                    badge = badge_el.get_text(strip=True)
+                    if handle:
+                        if "Ready to Ship" in badge:
+                            delivery_map[handle] = "Ready to Ship"
+                        elif "Pre Order" in badge:
+                            delivery_map[handle] = "Pre-Order"
+                        else:
+                            delivery_map[handle] = "Standard"
+        except:
+            pass
+
         saved = 0
         for rank, p in enumerate(all_prods[:20], 1):
             handle = p["handle"]
             price = float(p["variants"][0]["price"]) if p["variants"] else 0
             images = len(p.get("images", []))
             image_url = p["images"][0]["src"] if p["images"] else ""
+            delivery = delivery_map.get(handle, "Standard")
+            available = any(v.get("available", False) for v in p.get("variants", []))
             cur.execute("""
                 INSERT INTO products (product_id, platform_id, name, brand_name, product_url, image_url_primary)
                 VALUES (%s, %s, %s, %s, %s, %s)
@@ -278,11 +305,11 @@ for cat_name, collection in FABLEROOM_COLLECTIONS.items():
             product_fk = cur.fetchone()[0]
             cur.execute("""
                 INSERT INTO product_snapshots (product_id_fk, category_id, scrape_run_id, rank_current, price_current, price_tier,
-                    review_count, review_rating, image_count, image_urls, sponsored_flag, delivery_badge, scrape_timestamp)
+                    review_count, review_rating, image_count, image_urls, sponsored_flag, delivery_badge, oos_flag, scrape_timestamp)
                 VALUES (%s, (SELECT id FROM categories WHERE platform_id = %s AND category_l2 = %s LIMIT 1),
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """, (product_fk, fb_pid, cat_name, fb_run, rank, price, classify_tier(price),
-                  0, 0, images, json.dumps([image_url]), False, "Standard", datetime.now(timezone.utc)))
+                  0, 0, images, json.dumps([image_url]), False, delivery, not available, datetime.now(timezone.utc)))
             saved += 1
         fb_total += saved
         print(f"    => {saved} products")
