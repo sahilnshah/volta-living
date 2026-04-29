@@ -20,7 +20,7 @@ export async function POST() {
   syncStartedAt = new Date().toISOString();
 
   const scriptPath = process.env.SYNC_SCRIPT_PATH
-    || '/Users/sahil/product-intelligence/sync.sh';
+    || require('path').resolve(process.cwd(), '..', 'sync.sh');
 
   exec(
     `bash "${scriptPath}" 2>&1`,
